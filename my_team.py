@@ -17,6 +17,8 @@ OFENSIVE:
 DEFENSIVE:
 - stays on defense
 - chases invaders and eats them
+- indirect tracking by food
+- standing close to the middle food considering the entry point
 '''
 
 import random
@@ -291,17 +293,16 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
 
 class DefensiveReflexAgent(ReflexCaptureAgent):
     """
-    Keeps our side Pacman-free: chases visible invaders, keeps away from
-    them while scared, and patrols near our food otherwise.
+    A reflex agent that keeps its side Pacman-free.
     """
-
-    def patrol_target(self, game_state):
-        """Border cell that minimises total distance to the food we defend."""
-        food = self.get_food_you_are_defending(game_state).as_list()
-        if not food or not self.border:
-            return self.border[len(self.border) // 2] if self.border else self.start
-        return min(self.border, key=lambda b: sum(self.get_maze_distance(b, f) for f in food))
-
+    # init in order to store some variables
+    def __init__(self, index, time_for_computing=.1):
+        super().__init__(index, time_for_computing)
+        # store food grid and estimation
+        self.prev_food = set() # grid
+        self.invader_estimate = None # estimated position
+        self.invader_estimate_time = 0 # estimated time
+        
     def get_features(self, game_state, action):
         features = util.Counter()
         successor = self.get_successor(game_state, action)
@@ -315,20 +316,69 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
         features['on_defense'] = 1
         if my_state.is_pacman: features['on_defense'] = 0
 
+        ##############
+        ## TRACKING ##
         # Computes distance to invaders we can see
         enemies = [successor.get_agent_state(i) for i in self.get_opponents(successor)]
+        # (seen) invaders
         invaders = [a for a in enemies if a.is_pacman and a.get_position() is not None]
+
+        updated_tracking = False
+        ## VISIBLE TRACKING ##
+        d = game_state.data.layout.width * game_state.data.layout.height
+        for i in invaders:
+            p = i.get_position()
+            distance = self.get_maze_distance(my_pos, p)
+            if self.get_maze_distance(my_pos, p) < d:
+                d = distance
+                self.invader_estimate = p
+                updated_tracking = True
+
+
+        ## INDIRECT TRACKING ##
+        # indirectly track inveaders by food they eat
+        food = set(self.get_food_you_are_defending(game_state).as_list())
+        if not updated_tracking:
+            eaten = self.prev_food - food   # which were eaten
+            self.prev_food = food   # update the food grid
+            d = game_state.data.layout.width * game_state.data.layout.height
+            for p in eaten:
+                distance = self.get_maze_distance(my_pos, p)
+                if self.get_maze_distance(my_pos, p) < d:
+                    d = distance
+                    self.invader_estimate = p
+                    updated_tracking = True
+
+        # puntuación al comer fantasma
         features['num_invaders'] = len(invaders)
 
-        if invaders:
-            d = min(self.get_maze_distance(my_pos, a.get_position()) for a in invaders)
-            if scared:
-                # stay away from pacman if scared
-                features['scared_near'] = max(0, 3 - d)
-            else:
-                # otherwise get close to invaders
-                features['invader_distance'] = d
+        if self.invader_estimate:
+            d = self.get_maze_distance(my_pos, self.invader_estimate)
+            if invaders:
+                if scared:
+                    # stay away from pacman if scared
+                    features['scared_near'] = max(0, 3 - d)
+                else:
+                    # otherwise get close to invaders
+                    features['invader_distance'] = d
 
+
+        ## STAND IN THE MIDDLE OF FOOD ##
+        # calculate squared sum of distances of all points of food from the previous registered invader_estimate
+        if not updated_tracking and (self.invader_estimate_time < 6 or self.invader_estimate_time == None):
+            sum_distances = 0
+            for p in food:
+                # otherwise calculate from the center of the board
+                mid = (self.border[0][0], self.border[len(self.border)//2][1])
+                mid_d = self.get_maze_distance(p, mid)**2
+                sum_distances += self.get_maze_distance(p, my_pos)/mid_d
+            features['food_covering'] = sum_distances / len(food)
+            
+            self.invader_estimate_time += 1
+        else:
+            self.invader_estimate_time = 0
+            self.invader_estimate = None
+        
         
         if action == Directions.STOP: features['stop'] = 1
         rev = Directions.REVERSE[game_state.get_agent_state(self.index).configuration.direction]
@@ -337,6 +387,7 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
         return features
 
     def get_weights(self, game_state, action):
-        return {'num_invaders': -1000, 'on_defense': 100, 'invader_distance': -10,
-                'scared_near': -100, 'patrol_distance': -3,
+        return {'num_invaders': -1000, 'on_defense': 10000, 'invader_distance': -10,
+                'scared_near': -100, 
+                'food_covering': -2,
                 'stop': -1, 'reverse': -1}
