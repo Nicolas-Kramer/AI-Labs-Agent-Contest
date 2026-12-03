@@ -60,6 +60,8 @@ class ReflexCaptureAgent(CaptureAgent):
     """
     A base class for reflex agents that choose score-maximizing actions
     """
+    #This is added in order to stop the offensive agent from stopping
+    FORBID_STOP = False
 
     def __init__(self, index, time_for_computing=.1):
         super().__init__(index, time_for_computing)
@@ -101,6 +103,9 @@ class ReflexCaptureAgent(CaptureAgent):
         Picks among the actions with the highest Q(s,a).
         """
         actions = game_state.get_legal_actions(self.index)
+        #If there are other legal actions along with STOP, STOP is discarded. Otherwise it still is a legal action 
+        if self.FORBID_STOP and len(actions) > 1:
+            actions = [action for action in actions if action != Directions.STOP]
 
         # try/excepcion por si acaso algo falla, que no se de el partido por perdido
         try:
@@ -174,6 +179,8 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
     A reflex agent that seeks food, goes bank it, avoids ghosts and dying, 
     eats capsules, eats scared ghosts.
     """
+    #Stopping is of no use to an offensive agent, if it needs to avoid a defender it just needs to reverse
+    FORBID_STOP = True
 
     # vamos a jugar un poco con esta variable para decidir cuando volver a casa
     CARRY_LIMIT = 6
@@ -288,7 +295,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
                 'num_invaders': -300, 'invader_distance': -3,
                 'distance_to_home': -1,
                 'ghost_close': -20, 'died': -1000,
-                'stop': -50, 'reverse': -2}
+                'stop': -500, 'reverse': -2} #NICOLAS: I'll try to increase the negative weigths of stop and reverse to further discourage the agent from doing those
 
 
 class DefensiveReflexAgent(ReflexCaptureAgent):
