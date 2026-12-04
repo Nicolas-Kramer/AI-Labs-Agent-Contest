@@ -98,9 +98,7 @@ class ReflexCaptureAgent(CaptureAgent):
         # divided by 4 bc there are 4 agents total
         return timeleft // 4
 
-    ########################
-    ## A* TO AVOID GHOSTS ##
-    ########################
+    ##### A* search (ghost-aware) #####
 
     MOVES = [(Directions.NORTH, (0, 1)),
              (Directions.SOUTH, (0, -1)),
@@ -297,6 +295,8 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
     CARRY_LIMIT = 6
     # cuando va dejar de acercarse a los fantasmas asustados
     SCARED_SAFE_MARGIN = 4  
+    # maze distance within which a visible ghost forces us to head home
+    THREAT_RADIUS = 5
 
     def return_modes(self, game_state):
         """
@@ -311,7 +311,11 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
         return_mode = carrying > 0
 
         cur_enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
-        cur_threat_visible = any((not e.is_pacman) and e.get_position() is not None and e.scared_timer <= 2 for e in cur_enemies)
+        # a threat only counts if we are on their side (pacman), the ghost can
+        # really eat us (not scared long enough) and it is within THREAT_RADIUS
+        cur_threat_visible = cur_state.is_pacman and any(
+            self.get_maze_distance(cur_pos, g.get_position()) <= self.THREAT_RADIUS
+            for g in self.get_dangerous_ghosts(game_state))
         scared_timers = [e.scared_timer for e in cur_enemies]
         end_close = self.moves_left(game_state) <= dist_home_now + 3
 
