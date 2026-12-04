@@ -17,11 +17,10 @@ OFENSIVE:
 DEFENSIVE:
 - stays on defense
 - chases invaders and eats them
-- indirect tracking by food
-- standing close to the middle food considering the entry point
 '''
 
 import random
+import traceback
 import contest.util as util
 
 from contest.capture_agents import CaptureAgent
@@ -65,6 +64,8 @@ class ReflexCaptureAgent(CaptureAgent):
         super().__init__(index, time_for_computing)
         self.start = None
         self.border = []    # para tener registrada la frontera
+        self.mid_x = None   # x of our half's boundary column
+        self.dead_ends = set()
 
     def register_initial_state(self, game_state):
         CaptureAgent.register_initial_state(self, game_state)
@@ -76,6 +77,8 @@ class ReflexCaptureAgent(CaptureAgent):
         x = (width // 2) - 1 if self.red else (width // 2)
         # no registres paredes como frontera
         self.border = [(x, y) for y in range(height) if not game_state.has_wall(x, y)]
+        self.mid_x = x
+        self.dead_ends = self.find_dead_ends(game_state)
 
     ##### helpers #####
 
@@ -94,6 +97,121 @@ class ReflexCaptureAgent(CaptureAgent):
         timeleft = getattr(game_state.data, 'timeleft', 1200)
         # divided by 4 bc there are 4 agents total
         return timeleft // 4
+
+    ########################
+    ## A* TO AVOID GHOSTS ##
+    ########################
+
+    MOVES = [(Directions.NORTH, (0, 1)),
+             (Directions.SOUTH, (0, -1)),
+             (Directions.EAST, (1, 0)),
+             (Directions.WEST, (-1, 0))]
+
+    def is_enemy_side(self, pos):
+        return pos[0] > self.mid_x if self.red else pos[0] < self.mid_x
+
+    def find_dead_ends(self, game_state):
+        """
+        Whole dead-end branches: repeatedly prune cells that have at most one
+        free neighbour that is not already pruned.
+        """
+        walls = game_state.get_walls()
+        free = set((x, y) for x in range(walls.width) for y in range(walls.height)
+                   if not walls[x][y])
+        dead = set()
+        changed = True
+        while changed:
+            changed = False
+            for (x, y) in free:
+                if (x, y) in dead:
+                    continue
+                n = sum(1 for _, (dx, dy) in self.MOVES
+                        if (x + dx, y + dy) in free and (x + dx, y + dy) not in dead)
+                if n <= 1:
+                    dead.add((x, y))
+                    changed = True
+        return dead
+
+    def get_dangerous_ghosts(self, game_state):
+        """
+        Visible enemy ghosts that can eat us: not scared long enough for us to
+        reach (and eat) them. Same rule as 'prey' in the offensive features.
+        """
+        my_pos = game_state.get_agent_position(self.index)
+        ghosts = []
+        for i in self.get_opponents(game_state):
+            e = game_state.get_agent_state(i)
+            pos = e.get_position()
+            if e.is_pacman or pos is None:
+                continue
+            if e.scared_timer > self.get_maze_distance(my_pos, pos) + 1:
+                continue
+            ghosts.append(e)
+        return ghosts
+
+    def step_cost(self, pos, steps, ghost_positions):
+        """
+        Extra cost (on top of 1 per move) of standing on `pos` after `steps` moves.
+        - the closer a ghost is to the cell, the worse
+        - if a nearby ghost (<= 4) can reach the cell no later than we do, it is a
+          death trap
+        - dead ends are traps while someone is hunting us
+        """
+        cost = 0
+        for gp in ghost_positions:
+            d = self.get_maze_distance(pos, gp)
+            if d <= 4:
+                cost += (5 - d) * 5
+                # close to the cell AND able to get there no later than us
+                if d <= steps:
+                    cost += 100
+        if ghost_positions and pos in self.dead_ends:
+            cost += 20
+        return cost
+
+    def astar(self, game_state, start, goals, ghosts, stay_home=False, max_nodes=800):
+        """
+        A* over the maze grid.
+          g(n) = steps + ghost-aware step costs
+          h(n) = maze distance to the nearest goal (admissible)
+        Returns the list of directions to the cheapest goal ([] if none / already
+        there / node budget exceeded). stay_home=True never enters enemy cells
+        (unless the cell is a goal).
+        """
+        goals = set(goals)
+        if not goals:
+            return []
+        walls = game_state.get_walls()
+        ghost_positions = [g.get_position() for g in ghosts]
+
+        queue = util.PriorityQueue()
+        queue.push((start, [], 0), 0)
+        visited = set()
+        expanded = 0
+
+        while not queue.is_empty():
+            pos, path, cost = queue.pop()
+            if pos in visited:
+                continue
+            visited.add(pos)
+            if pos in goals:
+                return path
+            expanded += 1
+            if expanded > max_nodes:
+                break
+
+            x, y = pos
+            for direction, (dx, dy) in self.MOVES:
+                nxt = (x + dx, y + dy)
+                if nxt in visited or walls[nxt[0]][nxt[1]]:
+                    continue
+                if stay_home and nxt not in goals and self.is_enemy_side(nxt):
+                    continue
+                steps = len(path) + 1
+                new_cost = cost + 1 + self.step_cost(nxt, steps, ghost_positions)
+                h = min(self.get_maze_distance(nxt, g) for g in goals)
+                queue.push((nxt, path + [direction], new_cost), new_cost + h)
+        return []
 
 
     def choose_action(self, game_state):
@@ -180,6 +298,77 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
     # cuando va dejar de acercarse a los fantasmas asustados
     SCARED_SAFE_MARGIN = 4  
 
+    def return_modes(self, game_state):
+        """
+        Decides whether we should head home (return_mode) or run home
+        (urgent_return_mode). Shared by the features and the A* planner.
+        """
+        cur_state = game_state.get_agent_state(self.index)
+        cur_pos = cur_state.get_position()
+        carrying = cur_state.num_carrying
+        dist_home_now = self.distance_to_home(cur_pos)
+
+        return_mode = carrying > 0
+
+        cur_enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
+        cur_threat_visible = any((not e.is_pacman) and e.get_position() is not None and e.scared_timer <= 2 for e in cur_enemies)
+        scared_timers = [e.scared_timer for e in cur_enemies]
+        end_close = self.moves_left(game_state) <= dist_home_now + 3
+
+        # urgent return if end is close, threat or carrying a lot
+        urgent_return_mode = end_close or cur_threat_visible or carrying >= self.CARRY_LIMIT
+        # scared ghosts nos permiten seguir a por comida
+        if (not end_close and min(scared_timers) > dist_home_now + self.SCARED_SAFE_MARGIN):
+            urgent_return_mode = False
+            return_mode = False
+        return return_mode, urgent_return_mode, scared_timers
+
+    def choose_action(self, game_state):
+        """
+        A* when the situation needs a real path (running home, or moving
+        around visible ghosts); otherwise the feature-based reflex decides.
+        """
+        try:
+            action = self.plan_action(game_state)
+            if action is not None:
+                return action
+        except Exception:
+            traceback.print_exc()
+        return super().choose_action(game_state)
+
+    def plan_action(self, game_state):
+        my_state = game_state.get_agent_state(self.index)
+        my_pos = game_state.get_agent_position(self.index)
+        carrying = my_state.num_carrying
+        ghosts = self.get_dangerous_ghosts(game_state)
+        return_mode, urgent, _ = self.return_modes(game_state)
+
+        # 1) must bank: A* to the nearest border cell, around the ghosts
+        if my_state.is_pacman and urgent and carrying > 0:
+            plan = self.astar(game_state, my_pos, self.border, ghosts)
+            if plan:
+                return plan[0]
+
+        # 2) ghosts in sight: A* to the cheapest food / capsule instead of the
+        #    greedy reflex, so the path itself avoids the ghosts
+        if ghosts:
+            food = self.get_food(game_state).as_list()
+            goals = sorted(food, key=lambda f: self.get_maze_distance(my_pos, f))[:6]
+            opponents_active = any(e.scared_timer == 0 for e in
+                                   [game_state.get_agent_state(i)
+                                    for i in self.get_opponents(game_state)
+                                    if not game_state.get_agent_state(i).is_pacman])
+            if opponents_active:
+                goals += list(self.get_capsules(game_state))
+            # with nothing left to fetch (or a hopeless path) fall back to home
+            if my_state.is_pacman and (not goals or carrying > 0):
+                goals = list(self.border)
+            plan = self.astar(game_state, my_pos, goals, ghosts)
+            if plan:
+                return plan[0]
+
+        return None
+
     def get_features(self, game_state, action):
         features = util.Counter()
         successor = self.get_successor(game_state, action)
@@ -211,26 +400,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
         food_list = self.get_food(successor).as_list()
         features['num_food'] = len(food_list)
 
-        carrying = cur_state.num_carrying
-        dist_home_now = self.distance_to_home(cur_pos)
-
-        return_mode = False
-        if carrying > 0:
-            return_mode = True
-        
-        cur_enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
-        cur_threat_visible = any((not e.is_pacman) and e.get_position() is not None and e.scared_timer <= 2 for e in cur_enemies)
-        scared_timers = [e.scared_timer for e in cur_enemies]
-        end_close =  self.moves_left(game_state) <= dist_home_now + 3
-        
-        # urgent return if end is close, threat or carrying a lot
-        urgent_return_mode = False
-        if end_close or cur_threat_visible or carrying >= self.CARRY_LIMIT:
-            urgent_return_mode = True
-        # scared ghosts nos permiten seguir a por comida
-        if (not end_close and min(scared_timers) > dist_home_now + self.SCARED_SAFE_MARGIN):
-            urgent_return_mode = False
-            return_mode = False
+        return_mode, urgent_return_mode, scared_timers = self.return_modes(game_state)
 
         if return_mode:
             features['distance_to_home'] = self.distance_to_home(my_pos)
