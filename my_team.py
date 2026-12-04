@@ -89,6 +89,47 @@ class ReflexCaptureAgent(CaptureAgent):
             return self.get_maze_distance(pos, self.start)
         return min(self.get_maze_distance(pos, b) for b in self.border)
 
+    def a_star(self, game_state, start, goal):
+        """Find a shortest route to goal using maze distance as the heuristic."""
+        if start is None or goal is None:
+            return None
+
+        moves = (
+            (Directions.NORTH, 0, 1),
+            (Directions.SOUTH, 0, -1),
+            (Directions.EAST, 1, 0),
+            (Directions.WEST, -1, 0),
+        )
+        frontier = util.PriorityQueue()
+        frontier.push([start, [], 0], self.get_maze_distance(start, goal))
+        expanded = set()
+
+        while not frontier.is_empty():
+            # choose node from frontier: node added first
+            node, path, cost = frontier.pop()
+            # add n to expanded nodes
+            if node in expanded:
+                continue
+            if node == goal:
+                return path
+            expanded.add(node)
+
+            x, y = node
+            for direction, dx, dy in moves:
+                neighbor = (x + dx, y + dy)
+                if game_state.has_wall(neighbor[0], neighbor[1]):
+                    continue
+
+                new_cost = cost + 1
+                new_path = path + [direction]
+                priority = new_cost + self.get_maze_distance(neighbor, goal)
+                frontier.push([neighbor, new_path, new_cost], priority)
+
+        return None
+
+    def get_planned_action(self, game_state):
+        return None
+
     def moves_left(self, game_state):
         """
         Calculates the number of moves that the agent has left in the game
@@ -130,6 +171,10 @@ class ReflexCaptureAgent(CaptureAgent):
                         best_action = action
                         best_dist = dist
                 return best_action
+
+            planned_action = self.get_planned_action(game_state)
+            if planned_action in best_actions:
+                return planned_action
             
             return random.choice(best_actions)
         
@@ -186,6 +231,53 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
     CARRY_LIMIT = 6
     # cuando va dejar de acercarse a los fantasmas asustados
     SCARED_SAFE_MARGIN = 4  
+    #this function implements the A* star
+    def get_planned_action(self, game_state):
+        current_state = game_state.get_agent_state(self.index)
+        position = current_state.get_position()
+        if position is None or position != nearest_point(position):
+            return None
+
+        enemies = [
+            game_state.get_agent_state(index)
+            for index in self.get_opponents(game_state)
+        ]
+        visible_threat = any(
+            not enemy.is_pacman
+            and enemy.get_position() is not None
+            and enemy.scared_timer <= 2
+            for enemy in enemies
+        )
+
+        distance_home = self.distance_to_home(position)
+        should_return = (
+            visible_threat
+            or current_state.num_carrying >= self.CARRY_LIMIT
+            or self.moves_left(game_state) <= distance_home + 3
+        )
+
+        if should_return and self.border:
+            goal = min(
+                self.border,
+                key=lambda border_pos: self.get_maze_distance(position, border_pos)
+            )
+        else:
+            capsules = self.get_capsules(game_state)
+            opponents_active = any(enemy.scared_timer == 0 for enemy in enemies)
+            if capsules and opponents_active:
+                goals = capsules
+            else:
+                goals = self.get_food(game_state).as_list()
+
+            if not goals:
+                return None
+            goal = min(
+                goals,
+                key=lambda target: self.get_maze_distance(position, target)
+            )
+
+        path = self.a_star(game_state, position, goal)
+        return path[0] if path else None
 
     def get_features(self, game_state, action):
         features = util.Counter()
@@ -309,6 +401,37 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
         self.prev_food = set() # grid
         self.invader_estimate = None # estimated position
         self.invader_estimate_time = 0 # estimated time
+
+    def get_planned_action(self, game_state):
+        my_state = game_state.get_agent_state(self.index)
+        position = my_state.get_position()
+        if (position is None or position != nearest_point(position)
+                or my_state.is_pacman or my_state.scared_timer > 0):
+            return None
+
+        invaders = [
+            game_state.get_agent_state(index)
+            for index in self.get_opponents(game_state)
+        ]
+        invader_positions = [
+            invader.get_position()
+            for invader in invaders
+            if invader.is_pacman and invader.get_position() is not None
+        ]
+
+        if invader_positions:
+            goal = min(
+                invader_positions,
+                key=lambda target: self.get_maze_distance(position, target)
+            )
+        else:
+            goal = self.invader_estimate
+
+        if goal is None:
+            return None
+
+        path = self.a_star(game_state, position, goal)
+        return path[0] if path else None
         
     def get_features(self, game_state, action):
         features = util.Counter()
