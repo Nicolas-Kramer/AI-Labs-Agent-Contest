@@ -296,7 +296,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
     # cuando va dejar de acercarse a los fantasmas asustados
     SCARED_SAFE_MARGIN = 4  
     # maze distance within which a visible ghost forces us to head home
-    THREAT_RADIUS = 5
+    THREAT_RADIUS = 7
 
     def return_modes(self, game_state):
         """
@@ -462,106 +462,198 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
                 'num_invaders': -300, 'invader_distance': -3,
                 'distance_to_home': -1,
                 'ghost_close': -20, 'died': -1000,
-                'stop': -500, 'reverse': -2}
+                'stop': -50, 'reverse': -2}
 
 
 class DefensiveReflexAgent(ReflexCaptureAgent):
     """
-    A reflex agent that keeps its side Pacman-free.
+    Keeps our side Pacman-free.
     """
-    # init in order to store some variables
+
+    ESTIMATE_MEMORY = 6         # turns we trust an unseen estimate...
+    ESTIMATE_MEMORY_KNOWN = 12  # ...or this many while an enemy pacman is on our side
+    PATROL_MAX_AGE = 12         # turns before picking a new patrol target
+    SCARED_KEEP_AWAY = 4        # while scared, stay at least this far from invaders
+
     def __init__(self, index, time_for_computing=.1):
         super().__init__(index, time_for_computing)
-        # store food grid and estimation
-        self.prev_food = set() # grid
-        self.invader_estimate = None # estimated position
-        self.invader_estimate_time = 0 # estimated time
-        
+        self.prev_food = set()          # defended food at the previous turn
+        self.prev_capsules = set()      # defended capsules at the previous turn
+        self.invader_estimate = None    # estimated invader position
+        self.invader_estimate_time = 0  # turns since the estimate was refreshed
+        self.patrol_target = None
+        self.patrol_age = 0
+        self.middle = None              # cached "middle of our food" cell
+        self.middle_key = None
+
+    def register_initial_state(self, game_state):
+        super().register_initial_state(game_state)
+        self.prev_food = set(self.get_food_you_are_defending(game_state).as_list())
+        self.prev_capsules = set(self.get_capsules_you_are_defending(game_state))
+        self.invader_estimate = None
+        self.invader_estimate_time = 0
+        self.patrol_target = None
+        self.patrol_age = 0
+        self.middle = None
+        self.middle_key = None
+
+    ##### tracking (runs once per turn) #####
+
+    def update_tracking(self, game_state):
+        my_pos = game_state.get_agent_position(self.index)
+
+        enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
+        # is_pacman is known even for enemies we cannot see
+        n_invaders = sum(1 for e in enemies if e.is_pacman)
+        visible = [e for e in enemies if e.is_pacman and e.get_position() is not None]
+
+        # evidence from eaten food / capsules since the last turn
+        food = set(self.get_food_you_are_defending(game_state).as_list())
+        capsules = set(self.get_capsules_you_are_defending(game_state))
+        eaten = (self.prev_food - food) | (self.prev_capsules - capsules)
+        self.prev_food, self.prev_capsules = food, capsules
+
+        if visible:
+            closest = min(visible, key=lambda e: self.get_maze_distance(my_pos, e.get_position()))
+            self.invader_estimate = closest.get_position()
+            self.invader_estimate_time = 0
+        elif n_invaders == 0:
+            # nobody is on our side any more (left or died): any lead is stale
+            self.invader_estimate = None
+            self.invader_estimate_time = 0
+        elif eaten:
+            self.invader_estimate = min(eaten, key=lambda p: self.get_maze_distance(my_pos, p))
+            self.invader_estimate_time = 0
+        else:
+            # an invader is around but unseen: age the estimate, drop it when
+            # stale or when we are standing on it and found nobody
+            self.invader_estimate_time += 1
+            if (self.invader_estimate is not None and
+                    (self.invader_estimate_time > self.ESTIMATE_MEMORY_KNOWN or
+                     my_pos == self.invader_estimate)):
+                self.invader_estimate = None
+                self.invader_estimate_time = 0
+
+        # idle: keep moving instead of parking
+        if self.invader_estimate is None:
+            self.patrol_age += 1
+            if (self.patrol_target is None or my_pos == self.patrol_target or
+                    self.patrol_age > self.PATROL_MAX_AGE):
+                self.patrol_target = self.pick_patrol_target(food, my_pos)
+                self.patrol_age = 0
+        else:
+            self.patrol_target = None
+
+    def pick_patrol_target(self, food, my_pos):
+        """
+        Candidates: up to 3 boundary cells close to our food (at least 3 rows
+        apart) plus the 6 pellets nearest the middle of the boundary.
+        """
+        if not food or not self.border:
+            return None
+        by_food = sorted(self.border,
+                         key=lambda b: sum(self.get_maze_distance(b, f) for f in food))
+        chosen = []
+        for b in by_food:
+            if all(abs(b[1] - c[1]) >= 3 for c in chosen):
+                chosen.append(b)
+            if len(chosen) == 3:
+                break
+        mid = self.border[len(self.border) // 2]
+        pellets = sorted(food, key=lambda p: self.get_maze_distance(p, mid))[:6]
+        candidates = [c for c in chosen + pellets if c != my_pos]
+        return random.choice(candidates) if candidates else None
+
+    def get_middle(self, game_state):
+        """
+        The cell of our half that minimises the total maze distance to the food
+        we defend (the 'middle' of it). Cached until the food count changes.
+        """
+        food = self.get_food_you_are_defending(game_state).as_list()
+        key = len(food)
+        if self.middle is not None and self.middle_key == key:
+            return self.middle
+        if not food:
+            self.middle = self.border[len(self.border) // 2] if self.border else self.start
+        else:
+            walls = game_state.get_walls()
+            cells = [(x, y) for x in range(walls.width) for y in range(walls.height)
+                     if not walls[x][y] and not self.is_enemy_side((x, y))]
+            self.middle = min(cells, key=lambda c: sum(self.get_maze_distance(c, f) for f in food))
+        self.middle_key = key
+        return self.middle
+
+    ##### action selection #####
+
+    def choose_action(self, game_state):
+        try:
+            self.update_tracking(game_state)
+            action = self.chase_estimate(game_state)
+            if action is not None:
+                return action
+        except Exception:
+            traceback.print_exc()
+        return super().choose_action(game_state)
+
+    def chase_estimate(self, game_state):
+        """A* to the invader / eaten food without ever leaving our half."""
+        my_state = game_state.get_agent_state(self.index)
+        if (self.invader_estimate is None or my_state.is_pacman
+                or my_state.scared_timer > 0):
+            return None
+        my_pos = game_state.get_agent_position(self.index)
+        plan = self.astar(game_state, my_pos, [self.invader_estimate], [], stay_home=True)
+        return plan[0] if plan else None
+
+    ##### evaluation (read-only) #####
+
     def get_features(self, game_state, action):
         features = util.Counter()
         successor = self.get_successor(game_state, action)
 
+        cur_state = game_state.get_agent_state(self.index)
+        cur_pos = cur_state.get_position()
         my_state = successor.get_agent_state(self.index)
         my_pos = my_state.get_position()
-        # register if it is scared
-        scared = game_state.get_agent_state(self.index).scared_timer > 0
+        scared = cur_state.scared_timer > 0
 
-        # Computes whether we're on defense (1) or offense (0)
-        features['on_defense'] = 1
-        if my_state.is_pacman: features['on_defense'] = 0
+        features['on_defense'] = 0 if my_state.is_pacman else 1
+        # a scared ghost that is touched goes back to the start
+        if my_pos == self.start and cur_pos != self.start:
+            features['died'] = 1
 
-        ##############
-        ## TRACKING ##
-        # Computes distance to invaders we can see
         enemies = [successor.get_agent_state(i) for i in self.get_opponents(successor)]
-        # (seen) invaders
         invaders = [a for a in enemies if a.is_pacman and a.get_position() is not None]
+        d_visible = (min(self.get_maze_distance(my_pos, a.get_position()) for a in invaders)
+                     if invaders else None)
 
-        updated_tracking = False
-        ## VISIBLE TRACKING ##
-        d = game_state.data.layout.width * game_state.data.layout.height
-        for i in invaders:
-            p = i.get_position()
-            distance = self.get_maze_distance(my_pos, p)
-            if self.get_maze_distance(my_pos, p) < d:
-                d = distance
-                self.invader_estimate = p
-                updated_tracking = True
-
-
-        ## INDIRECT TRACKING ##
-        # indirectly track inveaders by food they eat
-        food = set(self.get_food_you_are_defending(game_state).as_list())
-        if not updated_tracking:
-            eaten = self.prev_food - food   # which were eaten
-            self.prev_food = food   # update the food grid
-            d = game_state.data.layout.width * game_state.data.layout.height
-            for p in eaten:
-                distance = self.get_maze_distance(my_pos, p)
-                if self.get_maze_distance(my_pos, p) < d:
-                    d = distance
-                    self.invader_estimate = p
-                    updated_tracking = True
-
-        # puntuación al comer fantasma
-        features['num_invaders'] = len(invaders)
-
-        if self.invader_estimate:
-            d = self.get_maze_distance(my_pos, self.invader_estimate)
-            if invaders:
-                if scared:
-                    # stay away from pacman if scared
-                    features['scared_near'] = max(0, 3 - d)
-                else:
-                    # otherwise get close to invaders
-                    features['invader_distance'] = d
-
-
-        ## STAND IN THE MIDDLE OF FOOD ##
-        # calculate squared sum of distances of all points of food from the previous registered invader_estimate
-        if not updated_tracking and (self.invader_estimate_time < 6 or self.invader_estimate_time == None):
-            sum_distances = 0
-            for p in food:
-                # otherwise calculate from the center of the board
-                mid = (self.border[0][0], self.border[len(self.border)//2][1])
-                mid_d = 0.5 + self.get_maze_distance(p, mid)**2
-                sum_distances += self.get_maze_distance(p, my_pos)/mid_d
-            features['food_covering'] = sum_distances / len(food)
-            
-            self.invader_estimate_time += 1
+        middle = None
+        if scared:
+            # cannot fight: keep away from invaders and wait near the middle
+            if d_visible is not None:
+                features['scared_near'] = max(0, self.SCARED_KEEP_AWAY - d_visible)
+            middle = self.get_middle(game_state)
+            features['scared_middle'] = self.get_maze_distance(my_pos, middle)
         else:
-            self.invader_estimate_time = 0
-            self.invader_estimate = None
-        
-        
-        if action == Directions.STOP: features['stop'] = 1
+            features['num_invaders'] = len(invaders)
+            if d_visible is not None:
+                features['invader_distance'] = d_visible
+            elif self.invader_estimate is not None:
+                features['invader_distance'] = self.get_maze_distance(my_pos, self.invader_estimate)
+            elif self.patrol_target is not None:
+                features['patrol_distance'] = self.get_maze_distance(my_pos, self.patrol_target)
+
+        # standing still is fine when we are scared and already at the middle
+        if action == Directions.STOP and not (scared and cur_pos == middle):
+            features['stop'] = 1
         rev = Directions.REVERSE[game_state.get_agent_state(self.index).configuration.direction]
-        if action == rev: features['reverse'] = 1
+        if action == rev:
+            features['reverse'] = 1
 
         return features
 
     def get_weights(self, game_state, action):
         return {'num_invaders': -1000, 'on_defense': 10000, 'invader_distance': -10,
-                'scared_near': -100, 
-                'food_covering': -2,
-                'stop': -1, 'reverse': -1}
+                'scared_near': -100, 'scared_middle': -5,
+                'patrol_distance': -3, 'died': -1000,
+                'stop': -100, 'reverse': -2}
