@@ -462,7 +462,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
                 'num_invaders': -300, 'invader_distance': -3,
                 'distance_to_home': -1,
                 'ghost_close': -20, 'died': -1000,
-                'stop': -50, 'reverse': -2}
+                'stop': -500, 'reverse': -2}
 
 
 class DefensiveReflexAgent(ReflexCaptureAgent):
@@ -544,7 +544,7 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
             for p in food:
                 # otherwise calculate from the center of the board
                 mid = (self.border[0][0], self.border[len(self.border)//2][1])
-                mid_d = self.get_maze_distance(p, mid)**2
+                mid_d = 0.5 + self.get_maze_distance(p, mid)**2
                 sum_distances += self.get_maze_distance(p, my_pos)/mid_d
             features['food_covering'] = sum_distances / len(food)
             
